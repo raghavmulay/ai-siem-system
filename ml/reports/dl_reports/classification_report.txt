@@ -1,0 +1,36 @@
+DNN Classification Report (KDD Cup 1999)
+======================================================================
+
+Epoch 13 (Val F1: 0.5989)
+
+Test Set: Original test.csv (22-class subset)
+Known-class test rows: 21,398
+
+                 precision    recall  f1-score   support
+
+           back       0.82      0.99      0.90       227
+buffer_overflow       0.17      0.35      0.23        17
+      ftp_write       0.04      0.50      0.08         2
+   guess_passwd       0.93      0.16      0.27       411
+           imap       0.25      1.00      0.40         2
+        ipsweep       0.90      0.97      0.94       479
+           land       1.00      1.00      1.00         2
+     loadmodule       0.10      0.50      0.16         4
+       multihop       0.00      0.00      0.00         9
+        neptune       1.00      1.00      1.00      6654
+           nmap       0.75      0.98      0.85       206
+         normal       0.97      0.90      0.93     11245
+           perl       1.00      1.00      1.00         1
+            phf       0.10      1.00      0.18         1
+            pod       0.89      0.91      0.90        35
+      portsweep       0.87      0.98      0.92       371
+        rootkit       0.00      0.25      0.01         4
+          satan       0.67      0.99      0.80       698
+          smurf       0.91      1.00      0.95       540
+       teardrop       0.88      1.00      0.94       104
+    warezclient       0.30      0.97      0.46       107
+    warezmaster       0.83      0.76      0.80       279
+
+       accuracy                           0.92     21398
+      macro avg       0.61      0.78      0.62     21398
+   weighted avg       0.95      0.92      0.93     21398
