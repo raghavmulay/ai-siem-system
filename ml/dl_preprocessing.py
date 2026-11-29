@@ -29,6 +29,7 @@ from .dl_config import (
     NUM_COLS, CAT_COLS, SCALER_PATH, DNN_LABEL_MAPPING,
     EXCLUDED_CLASSES, DNN_CLASS_NAMES,
 )
+from .dnn_preprocessor import DNNPreprocessor, save_dnn_preprocessor, DNN_PREPROCESSOR_FILENAME
 
 
 def load_kdd_data():
@@ -178,7 +179,8 @@ def create_train_val_test_splits(train_df, label_mapping):
     Create train/val/test splits from training data.
     
     Split strategy: 80/10/10 from training data
-    This provides leakage-aware evaluation while preserving original test set.
+    Uses stratified splitting where statistically possible (classes with sufficient samples).
+    Rare classes (< 5 samples) may not appear in val/test splits.
     
     Args:
         train_df: Training DataFrame
@@ -204,16 +206,82 @@ def create_train_val_test_splits(train_df, label_mapping):
     print(f"  Test (10%):   {test_size:,} samples")
     print(f"  Total:        {len(filtered_train):,} samples")
     
-    # Shuffle with random_state
-    shuffled_df = filtered_train.sample(frac=1, random_state=RANDOM_SEED).reset_index(drop=True)
+    # Analyze class distribution for stratification
+    class_counts = filtered_train["labels"].value_counts().sort_index()
     
-    # Split without stratification to avoid issues with rare classes
-    train_80 = shuffled_df[:train_size].copy()
-    temp_df = shuffled_df[train_size:].copy()
+    print(f"\nClass distribution analysis:")
+    print(f"  Total classes: {len(class_counts)}")
+    print(f"  Total samples: {len(filtered_train):,}")
     
-    # Split temp into val (50%) and test (50%)
-    val_10 = temp_df[:val_size].copy()
-    test_10 = temp_df[val_size:].copy()
+    # Stratification requires at least 2 samples per class in EACH split
+    # We'll stratify on classes with >= 10 samples (to ensure enough for train/val/test)
+    # Classes with fewer samples will be added only to training
+    stratifiable_classes = class_counts[class_counts >= 10].index.tolist()
+    rare_classes = class_counts[(class_counts >= 2) & (class_counts < 10)].index.tolist()
+    very_rare_classes = class_counts[class_counts < 2].index.tolist()
+    
+    print(f"  Stratifiable classes (>=10 samples): {len(stratifiable_classes)}")
+    print(f"  Rare classes (2-9 samples): {len(rare_classes)}")
+    print(f"  Very rare classes (<2 samples): {len(very_rare_classes)}")
+    
+    if rare_classes:
+        print(f"\n  Rare classes (may not appear in val/test):")
+        for rc in rare_classes:
+            print(f"    {rc}: {class_counts[rc]} samples")
+    
+    if very_rare_classes:
+        print(f"\n  Very rare classes (will be in train only):")
+        for vrc in very_rare_classes:
+            print(f"    {vrc}: {class_counts[vrc]} samples")
+    
+    # Use stratified split for stratifiable classes
+    from sklearn.model_selection import train_test_split
+    
+    # Separate stratifiable and non-stratifiable classes
+    stratifiable_df = filtered_train[filtered_train["labels"].isin(stratifiable_classes)].copy()
+    rare_df = filtered_train[filtered_train["labels"].isin(rare_classes)].copy()
+    very_rare_df = filtered_train[filtered_train["labels"].isin(very_rare_classes)].copy()
+    
+    print(f"\nStratification breakdown:")
+    print(f"  Stratifiable class samples: {len(stratifiable_df):,}")
+    print(f"  Rare class samples: {len(rare_df):,}")
+    print(f"  Very rare class samples: {len(very_rare_df):,}")
+    
+    # Split stratifiable classes with stratification
+    train_strat, temp_strat = train_test_split(
+        stratifiable_df,
+        test_size=0.20,  # 80/20 split
+        stratify=stratifiable_df["labels"],
+        random_state=RANDOM_SEED,
+    )
+    
+    # Split temp into val/test (50/50 each) - but these may have classes with 1 sample
+    # So we'll use stratification only if possible
+    try:
+        val_strat, test_strat = train_test_split(
+            temp_strat,
+            test_size=0.50,  # 50/50 split of remaining 20%
+            stratify=temp_strat["labels"],
+            random_state=RANDOM_SEED,
+        )
+    except ValueError as e:
+        # If stratification fails (classes with only 1 sample), use random split
+        print(f"\n  Note: Stratification failed for temp split, using random split")
+        val_strat, test_strat = train_test_split(
+            temp_strat,
+            test_size=0.50,
+            random_state=RANDOM_SEED,
+        )
+    
+    # Add rare and very rare classes to training only
+    train_80 = pd.concat([train_strat, rare_df, very_rare_df], ignore_index=True)
+    val_10 = val_strat.copy()
+    test_10 = test_strat.copy()
+    
+    # Shuffle each split
+    train_80 = train_80.sample(frac=1, random_state=RANDOM_SEED).reset_index(drop=True)
+    val_10 = val_10.sample(frac=1, random_state=RANDOM_SEED).reset_index(drop=True)
+    test_10 = test_10.sample(frac=1, random_state=RANDOM_SEED).reset_index(drop=True)
     
     # Verify sizes
     actual_train = len(train_80) / len(filtered_train) * 100
@@ -228,13 +296,19 @@ def create_train_val_test_splits(train_df, label_mapping):
     # Class distribution in splits
     print(f"\nClass distribution in splits:")
     for split_name, split_df in [("train", train_80), ("val", val_10), ("test", test_10)]:
-        class_counts = split_df["labels"].value_counts().sort_index()
-        print(f"  {split_name}: {len(class_counts)} classes")
-        for class_name, count in class_counts.items():
-            print(f"    {class_name}: {count:,}")
+        class_counts_split = split_df["labels"].value_counts().sort_index()
+        print(f"  {split_name}: {len(class_counts_split)} classes")
+        for class_name, count in class_counts_split.items():
+            rare_marker = " [RARE]" if class_name in rare_classes else ""
+            print(f"    {class_name}: {count:,}{rare_marker}")
     
     # Apply preprocessing to each split
     transformers = build_preprocessors(train_80)
+    
+    # Fit and save DNN preprocessor for inference
+    dnn_preprocessor, preprocessor_path = fit_and_save_dnn_preprocessor(
+        train_80, label_mapping, transformers, output_dir=None
+    )
     
     X_train, y_train, label_enc = apply_preprocessing(train_80, transformers, label_mapping)
     X_val, y_val, _ = apply_preprocessing(val_10, transformers, label_mapping)
@@ -388,7 +462,7 @@ def save_preprocessing_artifacts(transformers, label_mapping, splits, output_dir
     with open(label_path, "w") as f:
         json.dump(label_mapping, f, indent=2)
     
-    # Save scaler statistics
+    # Save scaler statistics (legacy, for compatibility)
     scaler = transformers["scaler"]
     scaler_stats = {
         "mean": scaler.mean_.tolist(),
@@ -416,6 +490,38 @@ def save_preprocessing_artifacts(transformers, label_mapping, splits, output_dir
         "scaler_stats": scaler_path,
         "split_sizes": splits_path,
     }
+
+
+def fit_and_save_dnn_preprocessor(train_df, label_mapping, transformers, output_dir=None):
+    """
+    Fit a DNNPreprocessor and save it to backend/models/.
+    
+    This creates a single artifact containing:
+    - Fitted OrdinalEncoder with all category mappings
+    - Fitted StandardScaler with mean/var/scale
+    - Feature ordering information
+    
+    Args:
+        train_df: Training DataFrame (used for fitting)
+        label_mapping: Dict with label encoding info
+        transformers: Dict with fitted 'scaler' and 'ord_enc'
+        output_dir: Output directory (default: backend/models)
+        
+    Returns:
+        tuple: (preprocessor_instance, saved_file_path)
+    """
+    if output_dir is None:
+        from .dl_config import MODEL_DIR
+        output_dir = MODEL_DIR
+    
+    # Create DNNPreprocessor and fit it
+    preprocessor = DNNPreprocessor()
+    preprocessor.fit(train_df)
+    
+    # Save it
+    filepath = save_dnn_preprocessor(preprocessor, output_dir)
+    
+    return preprocessor, filepath
 
 
 def apply_dnn_preprocessing(df, transformers, label_mapping, include_labels=True):

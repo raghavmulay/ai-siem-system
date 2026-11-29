@@ -61,6 +61,8 @@ from .dl_preprocessing import (
     save_preprocessing_artifacts,
 )
 
+import copy
+
 warnings.filterwarnings("ignore")
 
 # ============================================================================
@@ -445,7 +447,9 @@ def train_dnn():
         # Early stopping check
         if val_f1 > best_val_f1 + 0.0001:
             best_val_f1 = val_f1
-            best_model_state = model.state_dict().copy()
+            # Use copy.deepcopy to create a true independent snapshot
+            # This ensures the saved state won't change if model parameters are modified later
+            best_model_state = copy.deepcopy(model.state_dict())
             patience_counter = 0
             best_epoch = epoch + 1
             print(f"✓ Epoch {epoch+1:3d}: Train Loss={train_loss:.4f}, Val F1={val_f1:.4f} (NEW BEST)")

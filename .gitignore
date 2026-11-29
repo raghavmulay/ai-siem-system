@@ -54,3 +54,5 @@ ml/_audit.py
 ml/_audit2.py
 
 # NOTE: ml/*.py source files are intentionally NOT ignored
+# Local test environment
+.env.test

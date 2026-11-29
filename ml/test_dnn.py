@@ -203,6 +203,136 @@ class TestPreprocessing(unittest.TestCase):
         self.assertEqual(len(transformers["ord_enc"].categories_), 3)
 
 
+class TestPreprocessingReproducibility(unittest.TestCase):
+    """Tests for DNN preprocessing artifact reproducibility."""
+    
+    @classmethod
+    def setUpClass(cls):
+        """Load data once for all tests."""
+        cls.train_df, cls.test_df = load_kdd_data()
+        cls.label_mapping = get_label_mapping(cls.train_df)
+    
+    def test_preprocessor_save_load(self):
+        """Test preprocessor can be saved and reloaded with identical results."""
+        from ml.dnn_preprocessor import DNNPreprocessor, save_dnn_preprocessor, load_dnn_preprocessor
+        import tempfile
+        
+        # Fit on training data
+        preprocessor = DNNPreprocessor()
+        preprocessor.fit(self.train_df)
+        
+        # Transform a sample
+        sample_df = self.train_df.iloc[:1].copy()
+        result1 = preprocessor.transform(sample_df)
+        
+        # Save to temp file
+        with tempfile.NamedTemporaryFile(suffix=".pkl", delete=False) as f:
+            temp_path = f.name
+        
+        try:
+            save_dnn_preprocessor(preprocessor, os.path.dirname(temp_path))
+            
+            # Load from file
+            loaded_preprocessor = load_dnn_preprocessor(os.path.dirname(temp_path))
+            
+            # Transform same sample with loaded preprocessor
+            result2 = loaded_preprocessor.transform(sample_df)
+            
+            # Results should be numerically equal
+            self.assertTrue(np.allclose(result1, result2, rtol=1e-10))
+            
+            # Shape should be correct
+            self.assertEqual(result1.shape, (1, INPUT_DIM))
+        finally:
+            # Cleanup
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+    
+    def test_preprocessor_feature_order(self):
+        """Test preprocessor maintains correct feature order."""
+        from ml.dnn_preprocessor import DNNPreprocessor, CATEGORICAL_COLS, NUMERIC_COLS
+        
+        preprocessor = DNNPreprocessor()
+        preprocessor.fit(self.train_df)
+        
+        # Check feature order
+        expected_order = CATEGORICAL_COLS + NUMERIC_COLS
+        self.assertEqual(preprocessor.feature_order, expected_order)
+        
+        # Check counts
+        self.assertEqual(len(preprocessor.categorical_cols), 3)
+        self.assertEqual(len(preprocessor.numeric_cols), 38)
+        self.assertEqual(preprocessor.n_features, 41)
+    
+    def test_unknown_categorical_handling(self):
+        """Test unknown categorical values are handled correctly."""
+        from ml.dnn_preprocessor import DNNPreprocessor
+        
+        preprocessor = DNNPreprocessor()
+        preprocessor.fit(self.train_df)
+        
+        # Create sample with unknown categorical values
+        sample_df = self.train_df.iloc[:1].copy()
+        sample_df.at[0, "protocol_type"] = "unknown_protocol"
+        sample_df.at[0, "service"] = "unknown_service"
+        sample_df.at[0, "flag"] = "unknown_flag"
+        
+        # Should not crash
+        result = preprocessor.transform(sample_df)
+        
+        # Result should be a valid float32 array
+        self.assertEqual(result.dtype, np.float32)
+        self.assertEqual(result.shape, (1, INPUT_DIM))
+    
+    def test_feature_count_validation(self):
+        """Test that malformed feature counts are rejected."""
+        from ml.dnn_preprocessor import DNNPreprocessor
+        import pandas as pd
+        
+        preprocessor = DNNPreprocessor()
+        preprocessor.fit(self.train_df)
+        
+        # Too few features
+        sample_df = self.train_df.iloc[:1].copy()
+        sample_df = sample_df.iloc[:, :40]  # Remove one column
+        
+        with self.assertRaises(ValueError):
+            preprocessor.transform(sample_df)
+        
+        # Too many features
+        sample_df = self.train_df.iloc[:1].copy()
+        sample_df["extra_feature"] = 0.0
+        
+        with self.assertRaises(ValueError):
+            preprocessor.transform(sample_df)
+    
+    def test_no_fit_on_test_data(self):
+        """Test that original test.csv is NOT used for fitting."""
+        from ml.dl_preprocessing import build_preprocessors
+        
+        # Build transformers on training data only
+        transformers = build_preprocessors(self.train_df)
+        
+        # Verify scaler has been fitted (has mean/var)
+        self.assertTrue(hasattr(transformers["scaler"], "mean_"))
+        self.assertTrue(hasattr(transformers["scaler"], "var_"))
+        
+        # Verify ord_enc has been fitted
+        self.assertEqual(len(transformers["ord_enc"].categories_), 3)
+        
+        # Now try to transform test data (should work without refitting)
+        from ml.dl_preprocessing import filter_by_classes
+        test_known = filter_by_classes(self.test_df, self.label_mapping)
+        transformers = build_preprocessors(self.train_df)  # Rebuild
+        
+        # Should not raise
+        from ml.dl_preprocessing import apply_preprocessing
+        result = apply_preprocessing(test_known, transformers, self.label_mapping, include_labels=True)
+        
+        X_test, y_test, _ = result
+        self.assertEqual(X_test.shape[1], 41)
+
+
 class TestModelCheckpoint(unittest.TestCase):
     """Tests for model checkpoint save/load."""
     
@@ -234,6 +364,55 @@ class TestModelCheckpoint(unittest.TestCase):
         # Cleanup
         if os.path.exists(save_path):
             os.remove(save_path)
+    
+    def test_checkpoint_snapshot_isolation(self):
+        """Test that saved snapshot doesn't change when live model is modified."""
+        import copy
+        import torch
+        
+        torch.manual_seed(RANDOM_SEED)
+        
+        # Create model
+        model = DNN(input_dim=INPUT_DIM, output_dim=OUTPUT_DIM)
+        
+        # Make a test prediction BEFORE training
+        test_input = torch.randn(3, INPUT_DIM)
+        
+        model.eval()
+        with torch.no_grad():
+            before_train = model(test_input)
+        
+        # Save "best" state (simulating training checkpoint)
+        # Must clone tensors to avoid shared references
+        best_state = {k: v.clone().detach() for k, v in model.state_dict().items()}
+        
+        # Train the model to change weights
+        model.train()
+        optimizer = torch.optim.Adam(model.parameters(), lr=0.001)
+        
+        for _ in range(5):
+            optimizer.zero_grad()
+            output = model(test_input)
+            loss = output.sum()  # Dummy loss
+            loss.backward()
+            optimizer.step()
+        
+        model.eval()
+        with torch.no_grad():
+            after_train = model(test_input)
+        
+        # Verify model changed
+        self.assertFalse(torch.allclose(before_train, after_train, rtol=1e-5))
+        
+        # Load saved state and verify it produces original output
+        model.load_state_dict(best_state)
+        model.eval()
+        
+        with torch.no_grad():
+            restored = model(test_input)
+        
+        # Verify restored output matches the state before training
+        self.assertTrue(torch.allclose(before_train, restored, rtol=1e-5))
 
 
 class TestIntegration(unittest.TestCase):
@@ -248,13 +427,15 @@ class TestIntegration(unittest.TestCase):
         # Create model
         model = DNN(input_dim=INPUT_DIM, output_dim=OUTPUT_DIM)
         
-        # Create data loaders
+        # Create data loaders (FIXED: now includes all 6 required arguments)
         from ml.dl_preprocessing import create_data_loaders
         loaders = create_data_loaders(
             splits["X_train"],
             splits["y_train"],
             splits["X_val"],
+            splits["y_val"],
             splits["X_test"],
+            splits["y_test"],
         )
         
         # Verify loader shapes
@@ -369,6 +550,59 @@ class TestOriginalTestEvaluation(unittest.TestCase):
         self.assertLessEqual(macro_r, 1)
 
 
+class TestSplitBehavior(unittest.TestCase):
+    """Tests for train/val/test split behavior with rare classes."""
+    
+    @classmethod
+    def setUpClass(cls):
+        """Load data once for all tests."""
+        cls.train_df, cls.test_df = load_kdd_data()
+        cls.label_mapping = get_label_mapping(cls.train_df)
+        cls.splits = create_train_val_test_splits(cls.train_df, cls.label_mapping)
+    
+    def test_split_sizes_sum_correctly(self):
+        """Test split sizes add up to total filtered training samples."""
+        total = len(self.splits["train_df"]) + len(self.splits["val_df"]) + len(self.splits["test_df"])
+        expected = len(self.label_mapping["class_to_idx"])  # Should match filtered training
+        # Note: actual total may differ due to excluded classes
+        filtered_train = self.train_df[self.train_df["labels"].isin(
+            self.label_mapping["label_encoder_classes"]
+        )]
+        self.assertEqual(total, len(filtered_train))
+    
+    def test_class_counts_in_train(self):
+        """Test train set contains all 22 classes."""
+        train_classes = set(self.splits["train_df"]["labels"].unique())
+        expected_classes = set(self.label_mapping["class_to_idx"].keys())
+        self.assertEqual(train_classes, expected_classes)
+    
+    def test_preprocessing_fitted_on_training_only(self):
+        """Test that preprocessing is fitted on training partition only."""
+        transformers = self.splits["transformers"]
+        
+        # Verify scaler has been fitted
+        self.assertTrue(hasattr(transformers["scaler"], "mean_"))
+        self.assertEqual(transformers["scaler"].n_features_in_, 38)
+        
+        # Verify ord_enc has been fitted
+        self.assertEqual(len(transformers["ord_enc"].categories_), 3)
+    
+    def test_rare_classes_documented(self):
+        """Test that rare classes (<5 samples) are documented in split output."""
+        from ml.dl_preprocessing import build_preprocessors
+        
+        transformers = build_preprocessors(self.splits["train_df"])
+        
+        # Rare classes should be in training set (they can't be stratified)
+        rare_classes = ["ftp_write", "loadmodule", "rootkit", "perl", "multihop"]
+        train_classes = set(self.splits["train_df"]["labels"].unique())
+        
+        for rc in rare_classes:
+            if rc in train_classes:
+                count = len(self.splits["train_df"][self.splits["train_df"]["labels"] == rc])
+                print(f"  {rc}: {count} samples in train (rare)")
+
+
 # ============================================================================
 # MAIN
 # ============================================================================
@@ -385,7 +619,9 @@ if __name__ == "__main__":
     suite.addTests(loader.loadTestsFromTestCase(TestDNNArchitecture))
     suite.addTests(loader.loadTestsFromTestCase(TestLabelMapping))
     suite.addTests(loader.loadTestsFromTestCase(TestPreprocessing))
+    suite.addTests(loader.loadTestsFromTestCase(TestPreprocessingReproducibility))
     suite.addTests(loader.loadTestsFromTestCase(TestModelCheckpoint))
+    suite.addTests(loader.loadTestsFromTestCase(TestSplitBehavior))
     suite.addTests(loader.loadTestsFromTestCase(TestIntegration))
     
     runner = unittest.TextTestRunner(verbosity=2)

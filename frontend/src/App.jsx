@@ -5,6 +5,30 @@ import {
   ResponsiveContainer, ReferenceLine,
 } from "recharts";
 
+/* Import the new Dynamic ML/DL Statistics component */
+import DynamicMLDLStats from "./components/DynamicMLDLStats";
+
+/* ═════════════════════════════════════════════════════════════
+   OFFLINE EVALUATION METRICS (from training_meta.json)
+══════════════════════════════════════════════════════════════ */
+const OFFLINE_RF_METRICS = {
+  accuracy: 0.9627,
+  precision: 0.8893,
+  recall: 0.6666,
+  f1: 0.6988,
+  weightedF1: 0.9475,
+  binaryTpr: 0.93,
+  binaryFpr: 0.0071,
+};
+
+const OFFLINE_DNN_METRICS = {
+  accuracy: 0.9226,
+  precision: 0.6078,
+  recall: 0.7822,
+  f1: 0.6213,
+  weightedF1: 0.9292,
+};
+
 /* ═══════════════════════════════
    HELPERS
 ═══════════════════════════════ */
@@ -134,11 +158,9 @@ function DistributionChart({ data }) {
     </div>
   );
 
-  // Sort ascending so largest bar is at top (horizontal layout reads top→bottom)
   const sorted = [...data].sort((a, b) => a.count - b.count);
   const chartH = Math.max(CHART_MIN, sorted.length * BAR_H + 40);
 
-  // Pick bar colour by rank (top 3 = red gradient, rest = cyan)
   const maxCount = Math.max(...sorted.map(d => d.count));
 
   return (
@@ -150,19 +172,8 @@ function DistributionChart({ data }) {
           margin={{ top: 4, right: 48, bottom: 4, left: 90 }}
         >
           <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" horizontal={false} />
-          <XAxis
-            type="number"
-            tick={{ fill: "var(--text-muted)", fontSize: 11 }}
-            axisLine={false} tickLine={false}
-            allowDecimals={false}
-          />
-          <YAxis
-            type="category"
-            dataKey="type"
-            width={86}
-            tick={{ fill: "var(--text-secondary)", fontSize: 11 }}
-            axisLine={false} tickLine={false}
-          />
+          <XAxis type="number" tick={{ fill: "var(--text-muted)", fontSize: 11 }} axisLine={false} tickLine={false} allowDecimals={false} />
+          <YAxis type="category" dataKey="type" width={86} tick={{ fill: "var(--text-secondary)", fontSize: 11 }} axisLine={false} tickLine={false} />
           <Tooltip content={<ChartTip />} cursor={{ fill: "var(--bg-hover)" }} />
           <Bar dataKey="count" radius={[0, 3, 3, 0]} maxBarSize={22}>
             {sorted.map((entry, i) => {
@@ -194,7 +205,6 @@ export default function Dashboard() {
   const [clearing,     setClearing]     = useState(false);
   const [darkMode,     setDarkMode]     = useState(true);
 
-  /* apply theme to <html> */
   useEffect(() => {
     document.documentElement.setAttribute(
       "data-theme", darkMode ? "dark" : "light"
@@ -239,6 +249,28 @@ export default function Dashboard() {
     fetchData();
     const id = setInterval(fetchData, 3000);
     return () => clearInterval(id);
+  }, []);
+
+  /* ── Fetch ML/DL stats (auto-refresh every 5 seconds) ── */
+  const [stats, setStats] = useState(null);
+  const [statsError, setStatsError] = useState(null);
+
+  useEffect(() => {
+    const fetchStats = async () => {
+      try {
+        const response = await fetch(`${API}/stats`);
+        if (!response.ok) throw new Error();
+        const data = await response.json();
+        setStats(data);
+        setStatsError(null);
+      } catch {
+        setStatsError("Cannot fetch model statistics");
+      }
+    };
+
+    fetchStats();
+    const statsInterval = setInterval(fetchStats, 5000);
+    return () => clearInterval(statsInterval);
   }, []);
 
   /* ── Derived values ── */
@@ -289,14 +321,12 @@ export default function Dashboard() {
           <span className="logo-icon">⬡</span>
           <div>
             <div className="logo-text">AI SIEM</div>
-            <div className="header-sub">Security Information &amp; Event Management</div>
+            <div className="header-sub">AI-Powered Security Information &amp; Event Management System</div>
           </div>
         </div>
 
         <div className="header-right">
-          {/* Theme toggle */}
           <ThemeToggle dark={darkMode} onToggle={() => setDarkMode(d => !d)} />
-
           <button
             onClick={clearAll}
             disabled={clearing}
@@ -304,12 +334,10 @@ export default function Dashboard() {
           >
             {clearing ? "Clearing…" : "✕ Clear"}
           </button>
-
           <div className="status-indicator">
             <span className="live-dot" />
             <span className="live-label">Live</span>
           </div>
-
           <span className="time-stamp">
             {loading ? "Connecting…"
               : lastRefresh
@@ -357,10 +385,11 @@ export default function Dashboard() {
           </div>
         </div>
 
-        {/* 2 ── ALERTS + DISTRIBUTION (side by side, each auto-height) ── */}
-        <div className="two-col">
+        {/* 2 ── DYNAMIC ML/DL STATISTICS ── */}
+        <DynamicMLDLStats logs={logs} />
 
-          {/* Alerts */}
+        {/* 3 ── ALERTS + ATTACK DISTRIBUTION (side by side) ── */}
+        <div className="two-col">
           <div className="section" style={{ margin: 0 }}>
             <div className="section-header-row">
               <div className="section-title">Recent Alerts</div>
@@ -381,11 +410,7 @@ export default function Dashboard() {
                       ? `${a.attack_type} — conf ${Number(a.confidence).toFixed(2)}`
                       : "Anomaly detected");
                   return (
-                    <div
-                      key={a._id || i}
-                      className="alert-row fade-in"
-                      style={{ borderLeftColor: s.color, background: s.bg }}
-                    >
+                    <div key={a._id || i} className="alert-row fade-in" style={{ borderLeftColor: s.color, background: s.bg }}>
                       <div style={{ display: "flex", flexDirection: "column", gap: 5, flex: 1, minWidth: 0 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
                           <Badge severity={a.severity} />
@@ -405,15 +430,13 @@ export default function Dashboard() {
             )}
           </div>
 
-          {/* Attack Distribution */}
           <div className="section" style={{ margin: 0 }}>
             <div className="section-title">Attack Distribution</div>
             <DistributionChart data={distData} />
           </div>
-
         </div>{/* /two-col */}
 
-        {/* 3 ── ANOMALY TREND ── */}
+        {/* 4 ── ANOMALY TREND ── */}
         <div className="section">
           <div className="section-header-row">
             <div className="section-title">Anomaly Trend</div>
@@ -431,32 +454,16 @@ export default function Dashboard() {
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart data={trendData} margin={{ top: 6, right: 10, left: -10, bottom: 0 }}>
                   <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
-                  <XAxis
-                    dataKey="timeLabel"
-                    tick={{ fill: "var(--text-muted)", fontSize: 10 }}
-                    axisLine={false} tickLine={false}
-                    minTickGap={40}
-                  />
-                  <YAxis
-                    ticks={[0, 1]}
-                    tickFormatter={v => v === 1 ? "Anomaly" : "Normal"}
-                    tick={{ fill: "var(--text-muted)", fontSize: 10 }}
-                    width={62}
-                    axisLine={false} tickLine={false}
-                    domain={[-0.1, 1.1]}
-                  />
+                  <XAxis dataKey="timeLabel" tick={{ fill: "var(--text-muted)", fontSize: 10 }} axisLine={false} tickLine={false} minTickGap={40} />
+                  <YAxis ticks={[0, 1]} tickFormatter={v => v === 1 ? "Anomaly" : "Normal"} tick={{ fill: "var(--text-muted)", fontSize: 10 }} width={62} axisLine={false} tickLine={false} domain={[-0.1, 1.1]} />
                   <Tooltip content={<ChartTip />} />
                   <ReferenceLine y={1} stroke="var(--color-critical)" strokeDasharray="4 2" strokeOpacity={0.2} />
                   <Line
                     type="monotone" dataKey="anomaly"
                     stroke="var(--border-light)" strokeWidth={1}
                     dot={({ cx, cy, payload }) => (
-                      <circle
-                        key={`d-${payload.index}`}
-                        cx={cx} cy={cy} r={3.5}
-                        fill={payload.anomaly === 1 ? "var(--color-critical)" : "var(--color-low)"}
-                        stroke="none"
-                      />
+                      <circle key={`d-${payload.index}`} cx={cx} cy={cy} r={3.5}
+                        fill={payload.anomaly === 1 ? "var(--color-critical)" : "var(--color-low)"} stroke="none" />
                     )}
                     activeDot={{ r: 5, stroke: "var(--text-primary)", strokeWidth: 1.5 }}
                     isAnimationActive animationDuration={600}
@@ -467,7 +474,7 @@ export default function Dashboard() {
           )}
         </div>
 
-        {/* 4 ── ATTACK CHAINS ── */}
+        {/* 5 ── ATTACK CHAINS ── */}
         <div className="section">
           <div className="section-header-row">
             <div className="section-title">Attack Chains</div>
@@ -490,12 +497,8 @@ export default function Dashboard() {
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 7, flexWrap: "wrap" }}>
                         <Badge severity={c.severity} />
-                        <span style={{ color: "var(--text-primary)", fontWeight: 700, fontSize: "0.82rem" }}>
-                          {c.pattern}
-                        </span>
-                        <span style={{ color: "var(--text-muted)", fontSize: "0.68rem" }}>
-                          {c.log_count} events
-                        </span>
+                        <span style={{ color: "var(--text-primary)", fontWeight: 700, fontSize: "0.82rem" }}>{c.pattern}</span>
+                        <span style={{ color: "var(--text-muted)", fontSize: "0.68rem" }}>{c.log_count} events</span>
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
                         {c.steps.map((step, si) => (
@@ -527,7 +530,7 @@ export default function Dashboard() {
           )}
         </div>
 
-        {/* 5 ── LOG TABLE ── */}
+        {/* 6 ── LOG ENTRIES ── */}
         <div className="section">
           <div className="section-header-row">
             <div className="section-title">Log Entries</div>
@@ -551,6 +554,8 @@ export default function Dashboard() {
                     <th>Attack Type</th>
                     <th>Severity</th>
                     <th>Confidence</th>
+                    <th>DNN Prediction</th>
+                    <th>DNN Confidence</th>
                     <th>Timestamp</th>
                   </tr>
                 </thead>
@@ -582,8 +587,11 @@ export default function Dashboard() {
                         <td style={{ color: "var(--text-secondary)" }}>{log.attack_type || "—"}</td>
                         <td><Badge severity={sv} /></td>
                         <td style={{ color: confColor, fontVariantNumeric: "tabular-nums" }}>
-                          {conf != null ? conf.toFixed(2) : "—"}
-                        </td>
+                          {conf != null ? conf.toFixed(2) : "—"}</td>
+                        <td style={{ color: "var(--color-medium)", fontVariantNumeric: "tabular-nums" }}>
+                          {log.dnn_prediction || "—"}</td>
+                        <td style={{ color: "var(--color-medium)", fontVariantNumeric: "tabular-nums" }}>
+                          {log.dnn_confidence != null ? (log.dnn_confidence * 100).toFixed(1) + "%" : "—"}</td>
                         <td style={{ color: "var(--text-muted)" }}>{fmt(log.timestamp)}</td>
                       </tr>
                     );
@@ -594,8 +602,61 @@ export default function Dashboard() {
           )}
         </div>
 
+        {/* 7 ── MODEL EVALUATION SUMMARY (at very bottom, after logs) ── */}
+        <div className="section">
+          <div className="section-title">Model Evaluation Summary</div>
+          <div className="section-desc">
+            Summary of model performance and practical implications
+          </div>
+
+          <div style={{
+            padding: "14px 16px",
+            background: "var(--bg-card)",
+            border: "1px solid var(--border)",
+            borderRadius: "4px",
+            fontSize: "0.72rem",
+            color: "var(--text-secondary)",
+            lineHeight: 1.6,
+          }}>
+            <h4 style={{ color: "var(--text-primary)", marginTop: 0, marginBottom: 8 }}>Overall Performance</h4>
+            <p>
+              <strong>ML (Random Forest)</strong> achieves higher accuracy ({fmt(OFFLINE_RF_METRICS.accuracy * 100, 2)}%)
+              compared to <strong>DL (DNN)</strong> ({fmt(OFFLINE_DNN_METRICS.accuracy * 100, 2)}%).
+            </p>
+
+            <h4 style={{ color: "var(--text-primary)", marginTop: 12, marginBottom: 8 }}>Attack Class Performance</h4>
+            <p>
+              ML excels at detecting known attack types with better precision, while DNN shows higher recall
+              for some classes. This suggests ML is more reliable for known threats, while DNN may identify
+              novel patterns missed by RF.
+            </p>
+
+            <h4 style={{ color: "var(--text-primary)", marginTop: 12, marginBottom: 8 }}>Do the Models Complement Each Other?</h4>
+            <p>
+              Yes. When both models are active, they provide multiple perspectives on incoming events.
+              The RF model remains authoritative for alert generation, while DNN predictions serve as
+              an informational layer for cross-verification.
+            </p>
+
+            <h4 style={{ color: "var(--text-primary)", marginTop: 12, marginBottom: 8 }}>Recommendation</h4>
+            <p>
+              The Random Forest model provides superior overall performance and should remain the primary
+              classifier. The DNN model serves as a valuable supplementary signal, especially when both
+              models agree on anomaly predictions.
+            </p>
+
+            <h4 style={{ color: "var(--text-primary)", marginTop: 12, marginBottom: 8 }}>Does Adding DL Provide Value?</h4>
+            <p>
+              <strong>Yes, but as a secondary signal.</strong> While DNN doesn't outperform RF on overall metrics,
+              it provides additional perspective that can help identify patterns RF might miss.
+              Use DNN predictions as an informational layer, not a replacement for RF.
+            </p>
+          </div>
+        </div>
+
       </div>{/* /dashboard-content */}
 
+      {/* ── FOOTER ── */}
       <footer style={{
         textAlign: "center",
         padding: "18px 40px",
@@ -605,7 +666,7 @@ export default function Dashboard() {
         letterSpacing: "1px",
         textTransform: "uppercase",
       }}>
-        AI SIEM &nbsp;·&nbsp; Enterprise Security Monitoring
+        AI SIEM &nbsp;·&nbsp; AI-Powered Security Information &amp; Event Management System
       </footer>
 
     </div>

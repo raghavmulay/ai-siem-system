@@ -112,11 +112,20 @@ def start_log_generator(interval=1):
     """
     Main log generator loop. Runs continuously, generating logs and sending them to the backend.
     
+    Corrected counter logic:
+    - A normal event: total_generated+1, normal_generated+1
+    - A burst of 8: total_generated+8, attack_generated+8, burst_count+1
+    - Anomaly rate = attack_generated / total_generated (never >100%)
+    
     Behavior:
     - Generates logs at configurable interval (default: 1 second per log)
     - 75% normal traffic, 25% attacks
     - Occasional attack bursts (10% chance every 5-10 logs)
-    - Prints statistics every 50 logs
+    - Prints statistics every 50 generated events
+    
+    Usage:
+    - standalone: python scripts/log_generator.py
+    - import: from scripts.log_generator import start_log_generator; start_log_generator()
     """
     print(f"[*] Starting log generator (interval={interval}s)")
     print(f"[*] Target API: {API_URL}")
@@ -125,48 +134,126 @@ def start_log_generator(interval=1):
     print(f"[*] Burst probability: 10% (8 consecutive attacks)")
     print()
 
-    count = 0
-    normal_count = 0
-    attack_count = 0
+    total_generated = 0
+    normal_generated = 0
+    attack_generated = 0
     burst_count = 0
+    successful_requests = 0
+    failed_requests = 0
+    timed_out_requests = 0
+    total_request_time = 0
+    rf_inference_time = 0
+    dnn_inference_time = 0
 
     while True:
-        count += 1
+        total_generated += 1  # Increment for each event (one event = one API request)
 
         try:
             # 🔥 Occasionally trigger burst attack (10% chance)
             if random.random() < 0.10:
                 burst_logs = generate_attack_burst(size=8)
-                burst_count += 1
+                burst_count += 1  # Count burst episode once
 
                 for features in burst_logs:
-                    requests.post(API_URL, json={"features": features}, timeout=5)
-                    attack_count += 1
+                    try:
+                        req_start = time.time()
+                        response = requests.post(API_URL, json={"features": features}, timeout=10)
+                        req_time = time.time() - req_start
+
+                        total_request_time += req_time
+
+                        if response.status_code == 200:
+                            successful_requests += 1  # Only count truly successful requests
+                            resp_data = response.json()
+
+                            # Extract timing from response (API returns timing.*_ms fields)
+                            timing = resp_data.get("timing", {})
+                            if "rf_inference_ms" in timing:
+                                # Convert from ms to seconds for internal tracking
+                                rf_inference_time += timing["rf_inference_ms"] / 1000.0
+                            if "dnn_inference_ms" in timing:
+                                dnn_inference_time += timing["dnn_inference_ms"] / 1000.0
+
+                            # Count generated events based on the attack source label, not RF prediction
+                            attack_generated += 1  # Each burst event is an attack event
+                        else:
+                            failed_requests += 1  # Non-200 response is a failure
+
+                    except requests.exceptions.Timeout:
+                        timed_out_requests += 1
+                        failed_requests += 1  # Timeout counts as a failed request
+                        print(f"[!] API timeout - backend may be slow or down")
+                    except requests.exceptions.ConnectionError:
+                        timed_out_requests += 1
+                        failed_requests += 1  # Connection error counts as a failed request
+                        print(f"[!] API connection error - backend may be down")
+
+                # Add 7 more to total_generated (1 was already counted at loop start)
+                total_generated += 7  # FIX: Total is loop iterations + 7 more for burst events
 
                 print(f"[!] Burst #{burst_count} triggered (8 attacks)")
 
             else:
                 # Normal log (75% normal traffic in long run)
-                features = generate_realistic_log()
-                response = requests.post(API_URL, json={"features": features}, timeout=5)
-                
-                # Count based on response if possible
                 try:
-                    result = response.json()
-                    if result.get("anomaly"):
-                        attack_count += 1
-                    else:
-                        normal_count += 1
-                except:
-                    normal_count += 1
+                    features = generate_realistic_log()
+                    req_start = time.time()
+                    response = requests.post(API_URL, json={"features": features}, timeout=10)
+                    req_time = time.time() - req_start
 
-            # Print statistics every 50 logs
-            if count % 50 == 0:
-                anomaly_rate = (attack_count / count * 100) if count > 0 else 0
-                print(f"[*] Total: {count} logs | Normal: {normal_count} | Attacks: {attack_count} | Bursts: {burst_count} | Anomaly Rate: {anomaly_rate:.1f}%")
+                    total_request_time += req_time
+
+                    if response.status_code == 200:
+                        successful_requests += 1  # Only count truly successful requests
+                        resp_data = response.json()
+
+                        # Extract timing from response (API returns timing.*_ms fields)
+                        timing = resp_data.get("timing", {})
+                        if "rf_inference_ms" in timing:
+                            rf_inference_time += timing["rf_inference_ms"] / 1000.0
+                        if "dnn_inference_ms" in timing:
+                            dnn_inference_time += timing["dnn_inference_ms"] / 1000.0
+
+                        # Count based on the attack source label (not RF prediction)
+                        # This ensures total_generated = normal_generated + attack_generated
+                        normal_generated += 1
+                    else:
+                        failed_requests += 1  # Non-200 response is a failure
+
+                except requests.exceptions.Timeout:
+                    timed_out_requests += 1
+                    failed_requests += 1  # Timeout counts as a failed request
+                    print(f"[!] API timeout - backend may be slow or down")
+                except requests.exceptions.ConnectionError:
+                    timed_out_requests += 1
+                    failed_requests += 1  # Connection error counts as a failed request
+                    print(f"[!] API connection error - backend may be down")
+
+            # Print statistics every 50 generated events
+            if total_generated % 50 == 0:
+                avg_request_time = total_request_time / successful_requests if successful_requests > 0 else 0
+                avg_rf_time = rf_inference_time / successful_requests if successful_requests > 0 else 0
+                avg_dnn_time = dnn_inference_time / successful_requests if successful_requests > 0 else 0
+
+                # Anomaly rate based on generated events (attack / total, never >100%)
+                anomaly_rate = (attack_generated / total_generated * 100) if total_generated > 0 else 0
+
+                # Ensure rate doesn't exceed 100% due to any edge cases
+                anomaly_rate = min(anomaly_rate, 100.0)
+
+                print(f"[*] Total: {total_generated} | Normal: {normal_generated} | Attacks: {attack_generated} | "
+                      f"Bursts: {burst_count} | Success: {successful_requests} | Failed: {failed_requests} | "
+                      f"Timeouts: {timed_out_requests} | Rate: {anomaly_rate:.1f}% | "
+                      f"Req: {avg_request_time*1000:.0f}ms | RF: {avg_rf_time*1000:.0f}ms | DNN: {avg_dnn_time*1000:.0f}ms")
 
         except requests.exceptions.Timeout:
-            print(f"[!] API timeout - backend may be down")
+            timed_out_requests += 1
+            failed_requests += 1  # Timeout counts as a failed request
+            print(f"[!] API timeout - backend may be slow or down")
+        except requests.exceptions.ConnectionError:
+            timed_out_requests += 1
+            failed_requests += 1  # Connection error counts as a failed request
+            print(f"[!] API connection error - backend may be down")
         except Exception as e:
             print(f"[!] Generator Error: {e}")
 

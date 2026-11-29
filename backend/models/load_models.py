@@ -13,3 +13,9 @@ def load_models():
     classifier = joblib.load(classifier_path)
 
     return anomaly_model, classifier
+
+
+def get_dnn_status():
+    """Get DNN service status without importing the full service."""
+    from backend.services import dnn_service
+    return dnn_service.get_dnn_status()

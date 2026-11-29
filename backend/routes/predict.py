@@ -1,8 +1,10 @@
 from datetime import datetime
+import time
 from flask import Blueprint, jsonify, request
 from backend.services import ml_service, db_service
 from backend.services.intelligence import generate_alert, sort_alerts
 from backend.config.db_config import get_db
+from backend.services import dnn_service
 
 predict_bp = Blueprint("predict", __name__)
 
@@ -24,9 +26,29 @@ def predict():
             return jsonify({"error": "Missing or invalid 'features' list in request body"}), 400
 
         now = datetime.utcnow()
+        timing = {}
 
-        # ── 1. ML prediction (anomaly bool + decoded attack_type + confidence) ──
-        result = ml_service.predict(features)
+        # ── 1. ML prediction (RF + DNN) ───────────────────────────────────────
+        # RF prediction (authoritative)
+        rf_start = time.time()
+        rf_result = ml_service.predict(features)
+        timing["rf_inference_time"] = time.time() - rf_start
+        
+        # DNN prediction (informational, independent)
+        dnn_start = time.time()
+        dnn_result = dnn_service.predict(features)
+        timing["dnn_inference_time"] = time.time() - dnn_start
+
+        # Combine results: RF remains authoritative, DNN is informational
+        result = {
+            "anomaly":     rf_result["anomaly"],
+            "attack_type": rf_result["attack_type"],
+            "confidence":  rf_result["confidence"],
+            # DNN results for informational purposes
+            "dnn_prediction":    dnn_result.get("dnn_prediction"),
+            "dnn_confidence":    dnn_result.get("dnn_confidence"),
+            "dnn_model_version": dnn_result.get("dnn_model_version"),
+        }
 
         # Override with forced anomaly when caller knows the true label
         if force_anomaly and isinstance(force_anomaly, dict):
@@ -38,12 +60,21 @@ def predict():
 
         # ── 2. Store log ──────────────────────────────────────────────────────
         db = get_db()
+        db_start = time.time()
+        
+        # Add timing to result before inserting into DB
+        result["timing"] = {
+            "rf_inference_ms": timing["rf_inference_time"] * 1000,
+            "dnn_inference_ms": timing["dnn_inference_time"] * 1000,
+        }
+        
         db_service.insert_log({
             **result,
             "features":  features,
             "timestamp": now,
             "severity":  "LOW",      # placeholder; updated below if alert fires
         })
+        timing["db_write_time"] = time.time() - db_start
 
         # ── 3. Intelligence: severity + alert ────────────────────────────────
         alert = generate_alert({**result, "timestamp": now}, db)
@@ -58,6 +89,14 @@ def predict():
             }
         else:
             result["severity"] = "LOW"
+
+        # Add timing info to response for diagnostics
+        result["timing"] = {
+            "rf_inference_ms": timing["rf_inference_time"] * 1000,
+            "dnn_inference_ms": timing["dnn_inference_time"] * 1000,
+            "db_write_ms": timing["db_write_time"] * 1000,
+            "total_ms": sum(timing.values()) * 1000,
+        }
 
         return jsonify(result), 200
 

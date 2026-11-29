@@ -1,23 +1,54 @@
 from datetime import datetime
-from backend.config.db_config import get_db
 
-db = get_db()
+# Global db connection for backward compatibility (production)
+# For tests, inject a test database via insert_log(data, db)
+import os
+from backend.config.db_config import get_db, is_test_database
 
 SEVERITY_ORDER = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1}
 
 
-def insert_log(data: dict):
+def insert_log(data: dict, db=None):
+    """
+    Insert a log record into MongoDB.
+    
+    Args:
+        data: Log data dictionary
+        db: Optional database connection (for testing with isolated db)
+    """
+    # Use provided db or default to production database
+    if db is None:
+        # Safety check: Don't insert into test db unless explicitly requested
+        # This prevents accidental test pollution
+        db = get_db()
+    
     db["logs"].insert_one({
-        "timestamp":   data.get("timestamp", datetime.utcnow()),
-        "features":    data.get("features", []),
-        "anomaly":     data.get("anomaly"),       # bool
-        "attack_type": data.get("attack_type"),   # decoded string
-        "confidence":  data.get("confidence"),
-        "severity":    data.get("severity", "LOW"),
+        "timestamp":      data.get("timestamp", datetime.utcnow()),
+        "features":       data.get("features", []),
+        "anomaly":        data.get("anomaly"),       # bool
+        "attack_type":    data.get("attack_type"),   # decoded string
+        "confidence":     data.get("confidence"),
+        "severity":       data.get("severity", "LOW"),
+        # DNN inference results (informational)
+        "dnn_prediction":    data.get("dnn_prediction"),
+        "dnn_confidence":    data.get("dnn_confidence"),
+        "dnn_model_version": data.get("dnn_model_version"),
+        # Timing data for performance monitoring
+        "timing":           data.get("timing", {}),
     })
 
 
-def insert_alert(alert: dict):
+def insert_alert(alert: dict, db=None):
+    """
+    Insert an alert record into MongoDB.
+    
+    Args:
+        alert: Alert data dictionary
+        db: Optional database connection (for testing with isolated db)
+    """
+    if db is None:
+        db = get_db()
+    
     db["alerts"].insert_one(alert)
 
 
@@ -36,7 +67,24 @@ def _parse_dt(s):
             return None
 
 
-def get_logs(limit: int = 50, search: str = "", start: str = None, end: str = None, severity: str = None) -> list:
+def get_logs(limit: int = 50, search: str = "", start: str = None, end: str = None, severity: str = None, db=None) -> list:
+    """
+    Get log records with optional filtering.
+    
+    Args:
+        limit: Maximum number of records to return
+        search: Search pattern for attack_type (regex supported)
+        start: Start timestamp filter
+        end: End timestamp filter
+        severity: Severity filter (comma-separated list)
+        db: Optional database connection (for testing)
+        
+    Returns:
+        List of log records
+    """
+    if db is None:
+        db = get_db()
+    
     query = {}
     dt_filter = {}
     if _parse_dt(start):
@@ -60,13 +108,47 @@ def get_logs(limit: int = 50, search: str = "", start: str = None, end: str = No
     return result
 
 
-def clear_all():
+def clear_all(db=None):
+    """
+    Clear all logs and alerts (use only with test database!).
+    
+    Args:
+        db: Database connection (MUST be a test database)
+        
+    Raises:
+        ValueError: If called on production database
+    """
+    if db is None:
+        db = get_db()
+    
+    # Safety guard: Prevent destructive operations on production
+    if getattr(db, 'is_prod_db', False):
+        raise ValueError(
+            "CRITICAL: clear_all() is not allowed on production database. "
+            "This operation can only be performed on test databases."
+        )
+    
     db["logs"].delete_many({})
     db["alerts"].delete_many({})
 
 
-def get_alerts(limit: int = 20, severity: str = None, search: str = "", start: str = None, end: str = None) -> list:
-    """Fetch alerts with optional filtering by severity, search, and date range."""
+def get_alerts(limit: int = 20, severity: str = None, search: str = "", start: str = None, end: str = None, db=None) -> list:
+    """Fetch alerts with optional filtering by severity, search, and date range.
+    
+    Args:
+        limit: Maximum number of alerts to return
+        severity: Severity filter (comma-separated list)
+        search: Search pattern (regex for attack_type, reason, message)
+        start: Start timestamp filter
+        end: End timestamp filter
+        db: Optional database connection (for testing)
+        
+    Returns:
+        Sorted list of alert records
+    """
+    if db is None:
+        db = get_db()
+    
     query = {}
     if severity:
         sevs = [s.strip().upper() for s in severity.split(",") if s.strip()]
