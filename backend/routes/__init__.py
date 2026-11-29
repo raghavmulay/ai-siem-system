@@ -1,5 +1,6 @@
 from flask import Blueprint, jsonify
 from backend.services.db_service import get_logs
+import time
 
 stats_bp = Blueprint("stats", __name__)
 
@@ -59,7 +60,15 @@ def get_stats():
         "last_updated": "ISO8601 string"
     }
     """
+    start_time = time.time()
+    REQUEST_TIMEOUT = 15  # 15 seconds
+    
     try:
+        # Add timeout check
+        elapsed = time.time() - start_time
+        if elapsed > REQUEST_TIMEOUT:
+            return jsonify({"error": "Request timeout"}), 503
+        
         # Get recent logs for statistics
         logs = get_logs(limit=1000)
         

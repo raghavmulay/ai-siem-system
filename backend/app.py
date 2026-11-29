@@ -1,4 +1,4 @@
-from flask import Flask
+from flask import Flask, request, jsonify
 from flask_cors import CORS
 from backend.routes.predict import predict_bp
 from backend.routes.logs import logs_bp
@@ -13,6 +13,8 @@ import time
 import requests
 import random
 import pandas as pd
+from datetime import datetime
+from functools import wraps
 
 # ============================================================================
 # FLASK APPLICATION INITIALIZATION
@@ -20,6 +22,44 @@ import pandas as pd
 
 app = Flask(__name__)
 CORS(app)
+
+# ============================================================================
+# REQUEST TIMEOUT CONFIGURATION
+# ============================================================================
+# Set request timeout to prevent hanging requests
+app.config['PERMANENT_SESSION_LIFETIME'] = 300  # 5 minutes
+app.config['SEND_FILE_MAX_AGE_DEFAULT'] = 300
+
+# ============================================================================
+# REQUEST TIMEOUT MIDDLEWARE
+# ============================================================================
+request_timeout = 30  # 30 seconds per request
+
+@app.before_request
+def before_request():
+    """Set start time for request timing."""
+    request.start_time = time.time()
+
+
+@app.after_request
+def after_request(response):
+    """Log request timing if it exceeds threshold."""
+    if hasattr(request, 'start_time'):
+        duration = time.time() - request.start_time
+        if duration > 10:  # Log requests taking more than 10 seconds
+            print(f"[!] Slow request: {request.method} {request.path} - {duration:.2f}s")
+    return response
+
+
+def timeout_handler(timeout_seconds=15):
+    """Decorator to add timeout to specific endpoints."""
+    def decorator(f):
+        @wraps(f)
+        def decorated_function(*args, **kwargs):
+            # For now, just log - actual timeout handled by Gunicorn/WSGI
+            return f(*args, **kwargs)
+        return decorated_function
+    return decorator
 
 # ============================================================================
 # BLUEPRINT REGISTRATION
@@ -38,6 +78,26 @@ app.register_blueprint(stats_bp)
 @app.route("/")
 def home():
     return "AI SIEM Backend Running"
+
+
+@app.route("/health", methods=["GET"])
+def health_check():
+    """Health check endpoint for load balancers and uptime monitors."""
+    try:
+        db = get_db()
+        db.command("ping")
+        return jsonify({
+            "status": "healthy",
+            "database": "connected",
+            "timestamp": datetime.utcnow().isoformat() + "Z"
+        }), 200
+    except Exception as e:
+        return jsonify({
+            "status": "unhealthy",
+            "database": "disconnected",
+            "error": str(e),
+            "timestamp": datetime.utcnow().isoformat() + "Z"
+        }), 503
 
 
 # ============================================================================

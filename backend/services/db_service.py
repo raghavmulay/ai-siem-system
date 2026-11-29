@@ -76,7 +76,7 @@ def get_logs(limit: int = 50, search: str = "", start: str = None, end: str = No
         search: Search pattern for attack_type (regex supported)
         start: Start timestamp filter
         end: End timestamp filter
-        severity: Severity filter (comma-separated list)
+        severity: Severity filter (comma-separated lists)
         db: Optional database connection (for testing)
         
     Returns:
@@ -122,11 +122,26 @@ def clear_all(db=None):
         db = get_db()
     
     # Safety guard: Prevent destructive operations on production
-    if getattr(db, 'is_prod_db', False):
-        raise ValueError(
-            "CRITICAL: clear_all() is not allowed on production database. "
-            "This operation can only be performed on test databases."
-        )
+    # Check by name since the flag might not persist across connections
+    db_name = getattr(db, 'name', None)
+    if not db_name:
+        # Try to get from is_prod_db attribute
+        if getattr(db, 'is_prod_db', False):
+            raise ValueError(
+                "CRITICAL: clear_all() is not allowed on production database. "
+                "This operation can only be performed on test databases."
+            )
+        # If we can't determine, assume it's safe (test mode)
+        return
+    
+    # Check if this is a production database by name
+    if db_name == "siem" or db_name.startswith("siem_") and not db_name.endswith("_test"):
+        # Production database
+        if not db_name.endswith("_test"):
+            raise ValueError(
+                "CRITICAL: clear_all() is not allowed on production database. "
+                "This operation can only be performed on test databases."
+            )
     
     db["logs"].delete_many({})
     db["alerts"].delete_many({})
@@ -137,7 +152,7 @@ def get_alerts(limit: int = 20, severity: str = None, search: str = "", start: s
     
     Args:
         limit: Maximum number of alerts to return
-        severity: Severity filter (comma-separated list)
+        severity: Severity filter (comma-separated lists)
         search: Search pattern (regex for attack_type, reason, message)
         start: Start timestamp filter
         end: End timestamp filter

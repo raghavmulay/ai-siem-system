@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useRef, useCallback } from "react";
 import {
   LineChart, Line, BarChart, Bar, Cell,
   XAxis, YAxis, CartesianGrid, Tooltip,
@@ -193,6 +193,26 @@ function DistributionChart({ data }) {
 }
 
 /* ═══════════════════════════════
+   HELPER: Fetch with timeout
+═══════════════════════════════ */
+const API_TIMEOUT = 10000; // 10 seconds
+
+async function fetchWithTimeout(url, options = {}) {
+  const controller = new AbortController();
+  const id = setTimeout(() => controller.abort(), API_TIMEOUT);
+  
+  try {
+    const response = await fetch(url, {
+      ...options,
+      signal: controller.signal,
+    });
+    return response;
+  } finally {
+    clearTimeout(id);
+  }
+}
+
+/* ═══════════════════════════════
    MAIN DASHBOARD
 ═══════════════════════════════ */
 export default function Dashboard() {
@@ -203,9 +223,21 @@ export default function Dashboard() {
   const [loading,      setLoading]      = useState(true);
   const [errorMsg,     setErrorMsg]     = useState(null);
   const [clearing,     setClearing]     = useState(false);
+  const [clearResult,  setClearResult]  = useState(null); // { success, message }
   const [darkMode,     setDarkMode]     = useState(true);
+  
+  // Ref to track unmount
+  const isMounted = useRef(true);
 
   useEffect(() => {
+    isMounted.current = true;
+    return () => {
+      isMounted.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isMounted.current) return;
     document.documentElement.setAttribute(
       "data-theme", darkMode ? "dark" : "light"
     );
@@ -213,43 +245,84 @@ export default function Dashboard() {
 
   const API = import.meta.env.VITE_API_URL || "http://localhost:5000";
 
-  const fetchData = async () => {
+  const fetchData = useCallback(async () => {
+    if (!isMounted.current) return;
+    
     try {
       const [lr, ar, cr] = await Promise.all([
-        fetch(`${API}/logs`),
-        fetch(`${API}/alerts`),
-        fetch(`${API}/attack-chains`),
+        fetchWithTimeout(`${API}/logs`),
+        fetchWithTimeout(`${API}/alerts`),
+        fetchWithTimeout(`${API}/attack-chains`),
       ]);
-      if (!lr.ok || !ar.ok) throw new Error();
+      
+      if (!lr.ok || !ar.ok) throw new Error("API request failed");
+      
       const [ld, ad, cd] = await Promise.all([
         lr.json(), ar.json(), cr.ok ? cr.json() : { chains: [] },
       ]);
-      setLogs(ld);
-      setAlerts(ad);
-      setChains(cd.chains || []);
-      setLastRefresh(new Date());
-      setErrorMsg(null);
-    } catch {
-      setErrorMsg("Cannot reach backend — retrying…");
-    } finally {
-      setLoading(false);
+      
+      if (isMounted.current) {
+        setLogs(ld);
+        setAlerts(ad);
+        setChains(cd.chains || []);
+        setLastRefresh(new Date());
+        setErrorMsg(null);
+        setLoading(false);
+      }
+    } catch (err) {
+      if (isMounted.current) {
+        setErrorMsg(err.name === "AbortError" 
+          ? "Connection timed out — retrying…" 
+          : "Cannot reach backend — retrying…");
+        setLoading(false);
+      }
     }
-  };
+  }, [API]);
 
-  const clearAll = async () => {
+  const clearAll = useCallback(async () => {
     if (!window.confirm("Clear all logs and alerts?")) return;
+    
     setClearing(true);
+    setClearResult(null);
+    
     try {
-      await fetch(`${API}/clear`, { method: "DELETE" });
-      setLogs([]); setAlerts([]); setChains([]);
-    } finally { setClearing(false); }
-  };
+      const response = await fetchWithTimeout(`${API}/clear`, { method: "DELETE" });
+      
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        throw new Error(errorData.error || `HTTP ${response.status}`);
+      }
+      
+      const data = await response.json();
+      
+      // Clear local state only after successful response
+      setLogs([]);
+      setAlerts([]);
+      setChains([]);
+      setClearResult({ success: true, message: data.message || "All logs and alerts cleared successfully" });
+      
+    } catch (err) {
+      if (err.name === "AbortError") {
+        setClearResult({ success: false, message: "Clear operation timed out" });
+      } else {
+        setClearResult({ success: false, message: `Clear failed: ${err.message}` });
+      }
+    } finally {
+      if (isMounted.current) {
+        setClearing(false);
+      }
+    }
+  }, [API]);
 
+  // Initial fetch and polling
   useEffect(() => {
     fetchData();
     const id = setInterval(fetchData, 3000);
-    return () => clearInterval(id);
-  }, []);
+    return () => {
+      clearInterval(id);
+      isMounted.current = false;
+    };
+  }, [fetchData]);
 
   /* ── Fetch ML/DL stats (auto-refresh every 5 seconds) ── */
   const [stats, setStats] = useState(null);
@@ -258,20 +331,25 @@ export default function Dashboard() {
   useEffect(() => {
     const fetchStats = async () => {
       try {
-        const response = await fetch(`${API}/stats`);
+        const response = await fetchWithTimeout(`${API}/stats`);
         if (!response.ok) throw new Error();
         const data = await response.json();
         setStats(data);
         setStatsError(null);
-      } catch {
-        setStatsError("Cannot fetch model statistics");
+      } catch (err) {
+        if (err.name !== "AbortError") {
+          setStatsError("Cannot fetch model statistics");
+        }
       }
     };
 
     fetchStats();
     const statsInterval = setInterval(fetchStats, 5000);
-    return () => clearInterval(statsInterval);
-  }, []);
+    return () => {
+      clearInterval(statsInterval);
+      isMounted.current = false;
+    };
+  }, [API]);
 
   /* ── Derived values ── */
   const displayLogs  = logs.slice(0, 100);
@@ -368,6 +446,23 @@ export default function Dashboard() {
           fontSize: "0.75rem",
         }}>
           ⚠ {errorMsg}
+        </div>
+      )}
+
+      {/* ── CLEAR RESULT ── */}
+      {clearResult && (
+        <div style={{
+          margin: "14px 40px 0",
+          padding: "10px 14px",
+          background: clearResult.success 
+            ? "color-mix(in srgb, var(--color-low) 15%, transparent)" 
+            : "color-mix(in srgb, var(--color-critical) 8%, transparent)",
+          border: `1px solid ${clearResult.success ? "var(--color-low)" : "var(--color-critical)"}`,
+          borderRadius: "4px",
+          color: clearResult.success ? "var(--color-low)" : "var(--color-critical)",
+          fontSize: "0.75rem",
+        }}>
+          {clearResult.success ? "✓" : "⚠"} {clearResult.message}
         </div>
       )}
 
@@ -620,8 +715,8 @@ export default function Dashboard() {
           }}>
             <h4 style={{ color: "var(--text-primary)", marginTop: 0, marginBottom: 8 }}>Overall Performance</h4>
             <p>
-              <strong>ML (Random Forest)</strong> achieves higher accuracy ({fmt(OFFLINE_RF_METRICS.accuracy * 100, 2)}%)
-              compared to <strong>DL (DNN)</strong> ({fmt(OFFLINE_DNN_METRICS.accuracy * 100, 2)}%).
+              <strong>ML (Random Forest)</strong> achieves higher accuracy ({(OFFLINE_RF_METRICS.accuracy * 100).toFixed(2)}%)
+              compared to <strong>DL (DNN)</strong> ({(OFFLINE_DNN_METRICS.accuracy * 100).toFixed(2)}%).
             </p>
 
             <h4 style={{ color: "var(--text-primary)", marginTop: 12, marginBottom: 8 }}>Attack Class Performance</h4>
