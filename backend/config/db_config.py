@@ -59,7 +59,23 @@ def get_db(db_name: str = None):
     if not mongo_uri:
         raise ValueError("MONGO_URI is not set in environment variables")
     
-    client = MongoClient(mongo_uri)
+    try:
+        client = MongoClient(mongo_uri, serverSelectionTimeoutMS=5000, connectTimeoutMS=10000)
+        # Test connection immediately to fail fast with good error
+        client.admin.command('ping')
+    except Exception as e:
+        # Provide helpful error message with troubleshooting steps
+        raise ConnectionError(
+            f"Failed to connect to MongoDB. Check your MONGO_URI in .env file.\n"
+            f"Error: {str(e)}\n"
+            f"\n"
+            f"Troubleshooting steps:\n"
+            f"1. Verify MONGO_URI format: mongodb+srv://username:password@cluster.mongodb.net\n"
+            f"2. Check that your MongoDB Atlas cluster is running\n"
+            f"3. Ensure your IP is whitelisted in MongoDB Atlas Network Access\n"
+            f"4. Check your internet connection and DNS resolution"
+        ) from e
+    
     db = client[db_name]
     
     # Safety guard: Block destructive operations on production database
