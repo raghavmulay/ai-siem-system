@@ -195,7 +195,7 @@ function DistributionChart({ data }) {
 /* ═══════════════════════════════
    HELPER: Fetch with timeout
 ═══════════════════════════════ */
-const API_TIMEOUT = 10000; // 10 seconds
+const API_TIMEOUT = 30000; // 30 seconds (increased for slower backend responses)
 
 async function fetchWithTimeout(url, options = {}) {
   const controller = new AbortController();
